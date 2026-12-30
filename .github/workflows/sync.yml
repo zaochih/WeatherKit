@@ -1,0 +1,98 @@
+name: Sync Upstream
+
+# 每天把 dev 快进到 NSRingo/WeatherKit 的 dev；测试和 Worker 试打包通过才推送。
+# 推送 dev 会触发 Cloudflare 部署到线上。
+# GITHUB_TOKEN 不能推送对 .github/workflows 的改动，遇到时会失败，需要手动同步。
+
+on:
+  schedule:
+    - cron: "17 20 * * *" # 北京时间 04:17
+  workflow_dispatch:
+    inputs:
+      force_verify:
+        description: 没有更新时也运行测试
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream
+
+env:
+  UPSTREAM: https://github.com/NSRingo/WeatherKit.git
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.compare.outputs.sha }}
+      update: ${{ steps.compare.outputs.update }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+      - id: compare
+        run: |
+          git fetch --no-tags "$UPSTREAM" refs/heads/dev
+          sha=$(git rev-parse FETCH_HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$sha" = "$(git rev-parse HEAD)" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            echo "dev 已是最新：$sha" >> "$GITHUB_STEP_SUMMARY"
+          elif git merge-base --is-ancestor HEAD "$sha"; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            { echo "待同步到 $sha："; git log --format='- %h %s' "HEAD..$sha"; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::dev 无法快进到上游 $sha，需要手动处理"
+            exit 1
+          fi
+
+  # 这里会执行上游代码，只给只读权限
+  verify:
+    needs: check
+    if: needs.check.outputs.update == 'true' || inputs.force_verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: NSRingo/WeatherKit
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+      - run: node --test tests/*.test.mjs
+      - run: npx --yes wrangler@4 deploy --dry-run -c wrangler.workers.jsonc
+
+  push:
+    needs: [check, verify]
+    if: needs.check.outputs.update == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+      - env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          git fetch --no-tags "$UPSTREAM" "$SHA"
+          git push origin "$SHA:refs/heads/dev"
